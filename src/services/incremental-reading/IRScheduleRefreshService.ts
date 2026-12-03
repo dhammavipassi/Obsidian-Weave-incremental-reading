@@ -205,6 +205,13 @@ const FULL_INVALIDATION_RECOMPUTE_REASONS = new Set<ScheduleRecomputeReason>([
 	"ui_refresh",
 ]);
 
+/** 数据可能整体变少/重建：侧栏不得走 protectAgainstShrink 快路径留幽灵项。 */
+export function isFullInvalidationRecomputeReason(
+	reason: ScheduleRecomputeReason | undefined,
+): boolean {
+	return Boolean(reason && FULL_INVALIDATION_RECOMPUTE_REASONS.has(reason));
+}
+
 export function shouldUseDeckScopedScheduleRefresh(
 	reason: ScheduleRecomputeReason,
 	options?: Pick<RecomputeOptions, "deckIds" | "priorityDateKeys">,
@@ -212,7 +219,7 @@ export function shouldUseDeckScopedScheduleRefresh(
 	if (!options?.deckIds?.length || !options?.priorityDateKeys?.length) {
 		return false;
 	}
-	return !FULL_INVALIDATION_RECOMPUTE_REASONS.has(reason);
+	return !isFullInvalidationRecomputeReason(reason);
 }
 
 /** ir-data-updated 可由 runtime.notify 单独驱动的局部刷新（避免 Sidebar 双重重载）。 */
@@ -225,7 +232,7 @@ export function isProjectionPrimaryDataUpdate(
 	if (detail.reason === "change_priority") {
 		return false;
 	}
-	return !FULL_INVALIDATION_RECOMPUTE_REASONS.has(detail.reason);
+	return !isFullInvalidationRecomputeReason(detail.reason);
 }
 
 function notifyProjectionPatch(
@@ -286,6 +293,7 @@ export async function recomputeAndBroadcastIRData(
 		if (projectionDateKeys.length > 0) {
 			await syncCalendarProjectionFromPlannedSchedule(app, schedule, {
 				deckIds: schedule.deckIds,
+				requestedDeckIds: options?.deckIds,
 				priorityDateKeys: projectionDateKeys,
 			});
 		}
@@ -340,7 +348,11 @@ export async function recomputeAndBroadcastIRData(
 async function syncCalendarProjectionFromPlannedSchedule(
 	app: App,
 	schedule: IRPlannedSchedule,
-	options: { deckIds: string[]; priorityDateKeys: string[] },
+	options: {
+		deckIds: string[];
+		requestedDeckIds?: string[];
+		priorityDateKeys: string[];
+	},
 ): Promise<void> {
 	try {
 		const queryService = getSharedIRCalendarQueryService(app);
@@ -349,14 +361,26 @@ async function syncCalendarProjectionFromPlannedSchedule(
 			await getSharedIRWorkspaceSnapshotService(app).getWorkspaceData();
 		const scheduleFingerprint =
 			buildScheduleFingerprintFromWorkspace(workspaceData);
-		const allDeckIds = (schedule.deckIds || [])
+		const workspaceDeckIds = Array.from(
+			new Set(
+				Object.values(workspaceData.decksRecord || {})
+					.map((deck) => String(deck?.id || "").trim())
+					.filter(Boolean),
+			),
+		);
+		const scopedDeckIds = (options.deckIds || [])
 			.map((deckId) => String(deckId || "").trim())
 			.filter(Boolean);
+		const scopedDeckSet = new Set(scopedDeckIds);
+		const isUnscopedRequest =
+			!options.requestedDeckIds || options.requestedDeckIds.length === 0;
 		const coversAllDecks =
-			allDeckIds.length > 0 &&
-			options.deckIds.every((deckId) => allDeckIds.includes(deckId));
+			isUnscopedRequest ||
+			scopedDeckSet.size === 0 ||
+			(workspaceDeckIds.length > 0 &&
+				workspaceDeckIds.every((deckId) => scopedDeckSet.has(deckId)));
 		const cacheKey = queryService.buildQueryCacheKeyForDeckIds(
-			coversAllDecks ? [] : options.deckIds,
+			coversAllDecks ? [] : scopedDeckIds,
 			undefined,
 		);
 		const projectedSummary = await getProjectedScheduleSummary(app, {

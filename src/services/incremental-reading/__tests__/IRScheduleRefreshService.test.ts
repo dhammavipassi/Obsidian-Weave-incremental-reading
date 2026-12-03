@@ -4,6 +4,7 @@ const workspaceInvalidateMock = vi.fn();
 const calendarInvalidateMock = vi.fn();
 const scheduleIndexInvalidateMock = vi.fn();
 const projectionSyncMock = vi.fn();
+const getWorkspaceDataMock = vi.fn();
 
 vi.mock("../IRScheduleKernel", () => ({
 	getSharedIRScheduleKernel: () => ({
@@ -15,16 +16,7 @@ vi.mock("../IRScheduleKernel", () => ({
 vi.mock("../IRWorkspaceSnapshotService", () => ({
 	getSharedIRWorkspaceSnapshotService: () => ({
 		invalidate: workspaceInvalidateMock,
-		getWorkspaceData: vi.fn().mockResolvedValue({
-			generatedAt: 1,
-			decksRecord: {},
-			blocksRecord: {},
-			chunksRecord: {},
-			sourcesRecord: {},
-			history: {},
-			pdfTasks: [],
-			epubTasks: [],
-		}),
+		getWorkspaceData: getWorkspaceDataMock,
 	}),
 }));
 
@@ -42,14 +34,6 @@ vi.mock("../IRCalendarQueryService", () => ({
 vi.mock("../IRScheduleIndexService", () => ({
 	getSharedIRScheduleIndexService: () => ({
 		invalidate: scheduleIndexInvalidateMock,
-	}),
-}));
-
-vi.mock("../IRProjectedScheduleSummary", () => ({
-	getProjectedScheduleSummary: async (_app: unknown, options: any) => ({
-		schedule: options?.schedule ?? { days: [], deckIds: [], generatedAt: 0 },
-		dayLoadsByDate: new Map(),
-		dayLoadsByDeckId: new Map(),
 	}),
 }));
 
@@ -84,6 +68,22 @@ vi.mock("../IRDueDateIndexService", () => ({
 	},
 }));
 
+vi.mock("../IRProjectedScheduleSummary", () => ({
+	getProjectedScheduleSummary: vi.fn(async (_app: unknown, input: { schedule: unknown }) => ({
+		schedule: input.schedule,
+		dayLoadsByDate: new Map(),
+		dayLoadsByDeckId: new Map(),
+	})),
+}));
+
+vi.mock("../IRScheduleFingerprint", () => ({
+	buildScheduleFingerprintFromWorkspace: () => "workspace-fp",
+}));
+
+vi.mock("../IRCalendarCommittedDueMaterials", () => ({
+	buildCalendarMaterialsByCommittedDue: () => new Map([["2026-05-29", []]]),
+}));
+
 vi.mock("../../../utils/logger", () => ({
 	logger: {
 		error: vi.fn(),
@@ -94,6 +94,7 @@ vi.mock("../../../utils/logger", () => ({
 import {
 	IR_DATA_UPDATED_EVENT,
 	broadcastIRDataUpdated,
+	isFullInvalidationRecomputeReason,
 	recomputeAndBroadcastIRData,
 } from "../IRScheduleRefreshService";
 
@@ -113,6 +114,16 @@ class TestCustomEvent<T = unknown> {
 describe("IRScheduleRefreshService", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
+		getWorkspaceDataMock.mockResolvedValue({
+			generatedAt: 1,
+			decksRecord: {},
+			blocksRecord: {},
+			chunksRecord: {},
+			sourcesRecord: {},
+			history: {},
+			pdfTasks: [],
+			epubTasks: [],
+		});
 		recomputeScheduleForDeckMock.mockResolvedValue({
 			generatedAt: 123456,
 			deckIds: ["deck-1"],
@@ -209,6 +220,13 @@ describe("IRScheduleRefreshService", () => {
 		expect(event.detail).toEqual(detail);
 	});
 
+	it("marks ui_refresh / import as full-invalidation reasons for sidebar force refresh", () => {
+		expect(isFullInvalidationRecomputeReason("ui_refresh")).toBe(true);
+		expect(isFullInvalidationRecomputeReason("import_materials")).toBe(true);
+		expect(isFullInvalidationRecomputeReason("archive_block")).toBe(false);
+		expect(isFullInvalidationRecomputeReason(undefined)).toBe(false);
+	});
+
 	it("broadcasts a lightweight IR update without full cache invalidation by default", () => {
 		const detail = broadcastIRDataUpdated({} as any, {
 			reason: "ui_refresh",
@@ -270,6 +288,85 @@ describe("IRScheduleRefreshService", () => {
 				reason: "archive_block",
 				deckIds: ["deck-1"],
 			}),
+		);
+	});
+
+	it("keeps scoped cache key instead of polluting __all__::__default__ on partial deck recompute", async () => {
+		getWorkspaceDataMock.mockResolvedValue({
+			generatedAt: 1,
+			decksRecord: {
+				"deck-1": { id: "deck-1" },
+				"deck-2": { id: "deck-2" },
+			},
+			blocksRecord: {},
+			chunksRecord: {},
+			sourcesRecord: {},
+			history: {},
+			pdfTasks: [],
+			epubTasks: [],
+		});
+		recomputeScheduleForDeckMock.mockResolvedValue({
+			generatedAt: 123456,
+			deckIds: ["deck-1"],
+			days: [],
+			itemsByDate: new Map(),
+		});
+
+		await recomputeAndBroadcastIRData({} as any, "archive_block", {
+			deckIds: ["deck-1"],
+			priorityDateKeys: ["2026-05-29"],
+		});
+
+		expect(projectionSyncMock).toHaveBeenCalledWith(
+			expect.objectContaining({ cacheKey: "deck-1::__default__" }),
+		);
+	});
+
+	it("writes __all__::__default__ for unscoped recompute even when schedule expands all deckIds", async () => {
+		recomputeScheduleForDeckMock.mockResolvedValue({
+			generatedAt: 123456,
+			deckIds: ["deck-1", "deck-2"],
+			days: [],
+			itemsByDate: new Map(),
+		});
+
+		await recomputeAndBroadcastIRData({} as any, "ui_refresh", {
+			priorityDateKeys: ["2026-05-29"],
+		});
+
+		expect(projectionSyncMock).toHaveBeenCalledWith(
+			expect.objectContaining({ cacheKey: "__all__::__default__" }),
+		);
+	});
+
+	it("writes __all__::__default__ when explicit deckIds cover every workspace deck", async () => {
+		getWorkspaceDataMock.mockResolvedValue({
+			generatedAt: 1,
+			decksRecord: {
+				"deck-1": { id: "deck-1" },
+				"deck-2": { id: "deck-2" },
+			},
+			blocksRecord: {},
+			chunksRecord: {},
+			sourcesRecord: {},
+			history: {},
+			pdfTasks: [],
+			epubTasks: [],
+		});
+		recomputeScheduleForDeckMock.mockResolvedValue({
+			generatedAt: 123456,
+			deckIds: ["deck-1", "deck-2"],
+			days: [],
+			itemsByDate: new Map(),
+		});
+
+		await recomputeAndBroadcastIRData({} as any, "import_materials", {
+			deckIds: ["deck-2", "deck-1"],
+			priorityDateKeys: ["2026-05-29"],
+		});
+
+		expect(projectionSyncMock).toHaveBeenCalledWith(
+			expect.objectContaining({ cacheKey: "__all__::__default__" }),
 		);
 	});
 });
