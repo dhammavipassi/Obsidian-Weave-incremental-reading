@@ -27,6 +27,9 @@ describe("license-cloud-network", () => {
 		expect(
 			isCloudLicenseNetworkError(new Error("net::ERR_CONNECTION_REFUSED")),
 		).toBe(true);
+		expect(
+			isCloudLicenseNetworkError(new Error("net::ERR_CONNECTION_CLOSED")),
+		).toBe(true);
 		expect(isCloudLicenseNetworkError(new Error("connect ETIMEDOUT"))).toBe(
 			true,
 		);
